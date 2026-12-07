@@ -45,17 +45,22 @@ convention, stated explicitly because the alternative reading (delta_nwc as
 every sign.
 
 **Discounting convention is exact, not approximate, at the enterprise-value
-level.** Mid-year discounting multiplies every present value by exactly
-``(1 + WACC) ** 0.5`` relative to year-end discounting, for one reason: this
-module discounts the terminal value using the *same* time index as the final
-explicit forecast year (``t = n - 0.5`` under mid-year, ``t = n`` under
-year-end), so every dollar in the model -- explicit FCFF or terminal value --
-is scaled by the identical constant when the convention flips. That makes the
-mid-year/year-end enterprise-value ratio equal to ``sqrt(1 + WACC)`` exactly,
-not approximately, which is a strong assertion the test suite checks bit for
-bit. The equality does *not* extend to equity value or value per share, since
-the net-debt bridge below enterprise value is a fixed balance-sheet fact that
-does not scale with the discounting convention.
+level.** Mid-year discounting multiplies every explicit-year present value by
+exactly ``(1 + WACC) ** 0.5`` relative to year-end discounting. The
+perpetuity-growth terminal value is discounted using the *same* time index as
+the final explicit forecast year (``t = n - 0.5`` under mid-year, ``t = n``
+under year-end): it values the same stream of cash flows, which arrive through
+each year exactly as the explicit ones do, so with that method every dollar in
+the model is scaled by the identical constant when the convention flips and the
+mid-year/year-end enterprise-value ratio equals ``sqrt(1 + WACC)`` exactly, a
+strong assertion the test suite checks bit for bit. The exit-multiple terminal
+value is different: ``EBITDA * multiple`` is what the business would sell for
+at the *end* of year ``n``, a single value at a point in time rather than a
+stream of cash flows, so it is discounted at ``t = n`` under both conventions.
+Discounting it at ``n - 0.5`` would overstate it by ``sqrt(1 + WACC)``. The
+equalities do *not* extend to equity value or value per share, since the
+net-debt bridge below enterprise value is a fixed balance-sheet fact that does
+not scale with the discounting convention.
 
 **Equity bridge sign convention.** Every line between enterprise value and
 equity value is supplied as a **non-negative magnitude**; the formula itself
@@ -1189,8 +1194,10 @@ class DCFResult:
             is still fully computed and visible on ``terminal_value``.
         discounting_convention: Which of :data:`DISCOUNTING_CONVENTIONS` was used.
         terminal_discount_factor: Discount factor applied to the chosen
-            terminal value -- the same factor used for the final explicit
-            year, per the module docstring.
+            terminal value. For ``perpetuity_growth`` it is the final explicit
+            year's factor; an ``exit_multiple`` value is an end-of-year sale
+            price and is discounted at ``t = n`` under either convention, per
+            the module docstring.
         pv_of_terminal_value: The chosen terminal value, discounted.
         enterprise_value: ``pv_of_explicit_fcff + pv_of_terminal_value``.
         net_debt_bridge: The full enterprise-value-to-equity-value bridge.
@@ -1378,10 +1385,18 @@ def run_dcf(
         if terminal_value_method == "perpetuity_growth"
         else tv.exit_terminal_value
     )
-    # Discounted at the same timing as the final explicit year -- see the
-    # module docstring for why this makes the mid-year/year-end enterprise
-    # value ratio exactly sqrt(1 + WACC).
-    terminal_discount_factor = discounted[-1].discount_factor
+    if terminal_value_method == "perpetuity_growth":
+        # The perpetuity values cash flows that arrive through each year like
+        # the explicit ones, so it is discounted at the final explicit year's
+        # timing -- see the module docstring for why this makes the
+        # mid-year/year-end enterprise value ratio exactly sqrt(1 + WACC).
+        terminal_discount_factor = discounted[-1].discount_factor
+    else:
+        # EBITDA x multiple is a sale price at the end of the final year, not
+        # a mid-year cash flow: it is discounted a full n years under either
+        # convention.
+        final_year = float(discounted[-1].year)
+        terminal_discount_factor = (1.0 + wacc_build.wacc) ** (-final_year)
     pv_of_terminal_value = chosen_tv * terminal_discount_factor
     enterprise_value = pv_explicit + pv_of_terminal_value
 

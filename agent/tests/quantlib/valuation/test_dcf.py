@@ -218,6 +218,50 @@ def test_terminal_value_method_switch_changes_enterprise_value():
     assert perpetuity.enterprise_value != pytest.approx(exit_method.enterprise_value)
 
 
+
+@pytest.mark.parametrize("convention", ["mid_year", "year_end"])
+def test_exit_multiple_terminal_value_is_discounted_at_end_of_final_year(convention):
+    """EBITDA x multiple is a sale price at the end of year 3, not a mid-year flow.
+
+    Under either convention it is discounted three full years:
+    1056.0 / 1.0905**3 = 814.3046381149409.
+    """
+    result = run_dcf(
+        base_inputs(),
+        capital_structure_basis="target",
+        discounting_convention=convention,
+        terminal_value_method="exit_multiple",
+    )
+    wacc = result.wacc_build.wacc
+    assert result.terminal_discount_factor == pytest.approx((1.0 + wacc) ** -3, rel=1e-12)
+    assert result.pv_of_terminal_value == pytest.approx(814.3046381149409, rel=1e-12)
+    assert result.enterprise_value == pytest.approx(
+        result.pv_of_explicit_fcff + 814.3046381149409, rel=1e-12
+    )
+
+
+def test_exit_multiple_convention_switch_moves_only_the_explicit_years():
+    mid_year = run_dcf(
+        base_inputs(),
+        capital_structure_basis="target",
+        discounting_convention="mid_year",
+        terminal_value_method="exit_multiple",
+    )
+    year_end = run_dcf(
+        base_inputs(),
+        capital_structure_basis="target",
+        discounting_convention="year_end",
+        terminal_value_method="exit_multiple",
+    )
+    wacc = mid_year.wacc_build.wacc
+    assert mid_year.pv_of_terminal_value == pytest.approx(
+        year_end.pv_of_terminal_value, rel=1e-12
+    )
+    assert mid_year.pv_of_explicit_fcff == pytest.approx(
+        year_end.pv_of_explicit_fcff * math.sqrt(1.0 + wacc), rel=1e-12
+    )
+
+
 # ---------------------------------------------------------------------------
 # 2. Missing inputs are not runnable
 # ---------------------------------------------------------------------------
