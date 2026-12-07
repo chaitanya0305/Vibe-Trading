@@ -103,6 +103,7 @@ def compute_risk_xray(
     periods_per_year: int | None = PERIODS_PER_YEAR,
     var_levels: Sequence[float] = VAR_LEVELS,
     min_history: int = MIN_HISTORY_DAYS,
+    observed: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Compute the risk x-ray for a weighted basket.
 
@@ -116,6 +117,14 @@ def compute_risk_xray(
             ``calc_metrics``) — the runner's cross-market convention.
         var_levels: Tail levels for historical VaR / expected shortfall.
         min_history: Minimum valid bars a symbol must have to be included.
+        observed: Optional boolean panel shaped like ``closes``: ``True``
+            where the symbol has a bar on that date, even if its close is
+            unusable. A date on which a kept symbol has no bar is a calendar
+            difference, not a missing price, so it is dropped before returns
+            are taken and a basket that mixes calendars (crypto with
+            equities, or markets with different holidays) is measured
+            between the dates all its symbols share. ``None`` treats every
+            row as a bar for every symbol.
 
     Returns:
         A strict-JSON-safe dict (``json.dumps(..., allow_nan=False)`` must
@@ -169,7 +178,20 @@ def compute_risk_xray(
                 "weights renormalized over symbols that survived the history filter"
             )
 
-    aligned = frame[kept].dropna(axis=0, how="any")
+    panel = frame[kept]
+    if observed is not None:
+        # A date on which some kept symbol has no bar at all (a weekend for an
+        # equity held beside crypto, or one market's holiday) is not a missing
+        # price. Left in, its NaN breaks the return chain and discards the next
+        # return of every symbol in the basket, e.g. every Friday-to-Monday
+        # move. Measure returns between the dates every kept symbol shares,
+        # which is what a basket held across that gap earned.
+        has_bar = (
+            observed.reindex(index=panel.index, columns=kept).fillna(False).astype(bool)
+        )
+        panel = panel[has_bar.all(axis=1)]
+
+    aligned = panel.dropna(axis=0, how="any")
     if len(aligned) < 2:
         raise ValueError(
             "fewer than 2 shared trading days after aligning calendars across symbols"
@@ -178,7 +200,7 @@ def compute_risk_xray(
     # Compute each one-bar return before dropping incomplete shared dates.
     # Otherwise an interior missing close becomes a multi-bar move presented
     # as one observation and distorts volatility and tail risk.
-    returns = frame[kept].pct_change(fill_method=None).dropna(how="any")
+    returns = panel.pct_change(fill_method=None).dropna(how="any")
     if returns.empty:
         raise ValueError("no overlapping return observations across symbols")
 
@@ -186,8 +208,8 @@ def compute_risk_xray(
     port = returns.to_numpy(dtype=float) @ w
     port_returns = pd.Series(port, index=returns.index)
     # The row before the first valid return always has closes for every kept symbol.
-    first_return_position = frame[kept].index.get_loc(returns.index[0])
-    entry_label = frame[kept].index[first_return_position - 1]
+    first_return_position = panel.index.get_loc(returns.index[0])
+    entry_label = panel.index[first_return_position - 1]
 
     result: dict[str, Any] = {
         "inputs": {

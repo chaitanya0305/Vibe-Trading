@@ -128,7 +128,7 @@ class PortfolioRiskXrayTool(BaseTool):
             # shared row cap would sample the series down on longer windows.
             max_rows=0,
         )
-        closes = self._closes_frame(raw, symbols)
+        closes, observed = self._price_panel(raw, symbols)
         unresolved = raw.get("_unresolved") if isinstance(raw, Mapping) else None
 
         # Calendar bars have the same annual count across markets; preserve
@@ -139,7 +139,9 @@ class PortfolioRiskXrayTool(BaseTool):
             if token == "1M" or token.lower() == "1w"
             else PERIODS_PER_YEAR
         )
-        report = compute_risk_xray(closes, weights, periods_per_year=periods_per_year)
+        report = compute_risk_xray(
+            closes, weights, periods_per_year=periods_per_year, observed=observed
+        )
         envelope = {
             "status": "ok",
             "data": report,
@@ -208,8 +210,17 @@ class PortfolioRiskXrayTool(BaseTool):
         return start.isoformat(), end.isoformat()
 
     @staticmethod
-    def _closes_frame(raw: Mapping[str, Any], symbols: list[str]) -> pd.DataFrame:
-        """Shape the fetch envelope into a date-indexed close-price panel."""
+    def _price_panel(
+        raw: Mapping[str, Any], symbols: list[str]
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Shape the fetch envelope into a date-indexed close-price panel.
+
+        Returns:
+            ``(closes, observed)``. ``closes`` is the union-calendar close
+            panel; ``observed`` is ``True`` where a symbol returned a bar for
+            that date (even one with an unusable close), so the risk engine
+            can tell another market's calendar from a missing price.
+        """
         series: dict[str, pd.Series] = {}
         for sym in symbols:
             records = raw.get(sym)
@@ -239,4 +250,12 @@ class PortfolioRiskXrayTool(BaseTool):
                 series[sym] = pd.Series(prices, index=times, name=sym).sort_index()
         if not series:
             raise ValueError("no close prices returned for any requested symbol")
-        return pd.DataFrame(series)
+        closes = pd.DataFrame(series)
+        observed = pd.DataFrame(
+            {
+                sym: closes.index.isin(values.index)
+                for sym, values in series.items()
+            },
+            index=closes.index,
+        )
+        return closes, observed
