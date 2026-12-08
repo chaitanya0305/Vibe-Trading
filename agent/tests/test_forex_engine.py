@@ -357,3 +357,109 @@ class TestMetals:
         engine = _make_engine()
         engine._active_symbol = "EURUSD"
         assert engine.round_size(5500.0, 1.10) == 5000.0
+
+
+# ---------------------------------------------------------------------------
+# Margin stop-out
+# ---------------------------------------------------------------------------
+
+
+class _FrameLoader:
+    def __init__(self, frames: dict[str, pd.DataFrame]) -> None:
+        self._frames = frames
+
+    def fetch(self, *args, **kwargs):
+        return {code: frame.copy() for code, frame in self._frames.items()}
+
+
+class _ConstantSignal:
+    def __init__(self, weight: float) -> None:
+        self._weight = weight
+
+    def generate(self, data_map):
+        return {code: pd.Series(self._weight, index=df.index) for code, df in data_map.items()}
+
+
+def _eurusd_selloff() -> pd.DataFrame:
+    """A 2% slide and full recovery: 2 points of loss per point of equity at 100:1."""
+    dates = pd.bdate_range("2025-01-06", periods=10)
+    close = [1.1000, 1.0950, 1.0900, 1.0850, 1.0800, 1.0750, 1.0800, 1.0850, 1.0900, 1.0950]
+    return pd.DataFrame(
+        {
+            "open": close,
+            "high": [c + 0.001 for c in close],
+            "low": [c - 0.001 for c in close],
+            "close": close,
+            "volume": 1_000_000.0,
+        },
+        index=dates,
+    )
+
+
+def _run_selloff(tmp_path, weight: float = 1.0, **overrides):
+    frame = _eurusd_selloff()
+    config = {
+        "codes": ["EURUSD=X"],
+        "start_date": str(frame.index[0].date()),
+        "end_date": str(frame.index[-1].date()),
+        "source": "yfinance",
+        "initial_cash": 100_000.0,
+        "swap_enabled": False,
+        **overrides,
+    }
+    engine = ForexEngine(config)
+    metrics = engine.run_backtest(
+        config, _FrameLoader({"EURUSD=X": frame}), _ConstantSignal(weight), tmp_path,
+    )
+    return engine, metrics
+
+
+class TestStopOut:
+    def test_leveraged_loss_is_stopped_out_before_equity_goes_negative(self, tmp_path) -> None:
+        """At 100:1 a 1.8% slide costs more than the account; the broker closes it out."""
+        engine, metrics = _run_selloff(tmp_path)
+
+        equities = [snap.equity for snap in engine.equity_snapshots]
+        assert min(equities) > 0
+        assert metrics["max_drawdown"] > -1.0
+        stopped = [t for t in engine.trades if t.exit_reason == "stop_out"]
+        assert stopped
+        # The account cannot "recover" a loss the broker already realised:
+        # without a stop-out the run ended at -1.5% after a -183% drawdown.
+        assert metrics["total_return"] < -0.4
+        assert metrics["stop_outs"][0]["symbols"] == ["EURUSD=X"]
+        assert metrics["stop_outs"][0]["margin_level"] <= 0.5
+
+    def test_stop_out_fills_at_the_adverse_extreme(self, tmp_path) -> None:
+        engine, _ = _run_selloff(tmp_path, slippage_pips=0.0, spread_pips_override=0.0)
+        first = next(t for t in engine.trades if t.exit_reason == "stop_out")
+        bar = _eurusd_selloff().loc[first.exit_time]
+        assert first.exit_price == pytest.approx(bar["low"])
+
+    def test_book_within_margin_is_not_stopped_out(self, tmp_path) -> None:
+        """A 10% weight is 10:1 effective leverage; a 2% slide is a 20% loss, not a stop-out."""
+        engine, metrics = _run_selloff(tmp_path, weight=0.1)
+        assert not [t for t in engine.trades if t.exit_reason == "stop_out"]
+        assert "stop_outs" not in metrics
+
+    def test_short_is_marked_at_the_bar_high(self) -> None:
+        engine = _make_engine(stop_out_level=0.5)
+        ts = pd.Timestamp("2025-01-07")
+        engine.positions["EURUSD=X"] = Position(
+            symbol="EURUSD=X", direction=-1, entry_price=1.1000,
+            entry_time=pd.Timestamp("2025-01-06"), size=9_000_000.0, leverage=100.0,
+        )
+        margin = 9_000_000.0 * 1.1 / 100.0
+        engine.capital = 100_000.0 - margin
+        bar = pd.DataFrame(
+            {"open": [1.1000], "high": [1.1070], "low": [1.0990], "close": [1.1000]},
+            index=[ts],
+        )
+        engine._apply_stop_out(ts, {"EURUSD=X": bar})
+        assert "EURUSD=X" not in engine.positions
+        assert engine.trades[-1].exit_reason == "stop_out"
+
+    @pytest.mark.parametrize("level", [-0.1, float("nan"), float("inf"), True, "0.5"])
+    def test_invalid_stop_out_level_is_rejected(self, level) -> None:
+        with pytest.raises(ValueError, match="stop_out_level"):
+            _make_engine(stop_out_level=level)

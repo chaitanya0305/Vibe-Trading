@@ -6,18 +6,27 @@ Market rules:
   - Leverage: 50:1 to 500:1 (configurable)
   - Standard lot = 100,000 units of base currency (metals differ: see _METAL_SPECS)
   - Swap (overnight rollover interest) at daily close
+  - Margin stop-out: every open position is closed once equity falls to
+    ``stop_out_level`` of the margin in use (50% by default)
   - No price limits, no restrictions on direction
   - PnL in quote currency (converted via exit price for cross pairs)
 """
 
 from __future__ import annotations
 
+import math
+from typing import Any, Dict, List
+
 import pandas as pd
 
 from backtest.engines.base import BaseEngine
 # ``_normalize_symbol`` lives in ``_market_hooks`` (single source of truth);
 # re-imported here so external callers (tests) keep their existing import path.
-from backtest.engines._market_hooks import _normalize_symbol, calc_forex_swap
+from backtest.engines._market_hooks import (
+    _liquidation_mark,
+    _normalize_symbol,
+    calc_forex_swap,
+)
 
 
 # ── Typical spreads in pips (1 pip = 0.0001 for most pairs, 0.01 for JPY) ──
@@ -42,6 +51,11 @@ _DEFAULT_SPREAD_PIPS = 2.0
 
 # Standard lot size (FX pairs)
 STANDARD_LOT = 100_000
+
+# Margin level (equity / margin in use) at which the account is stopped out.
+# 50% is the retail CFD close-out level ESMA mandates and the common broker
+# default.
+DEFAULT_STOP_OUT_LEVEL = 0.5
 
 # ── Metals quote and size differently from FX pairs ──
 #
@@ -95,6 +109,9 @@ class ForexEngine(BaseEngine):
       - lot_size: default 100000 (standard lot)
       - swap_enabled: default True
       - slippage_pips: additional slippage beyond spread, default 0.3
+      - stop_out_level: margin level (equity / margin in use) at or below
+        which every open position is closed, default 0.5. ``0`` stops out
+        only once equity is exhausted.
     """
 
     def __init__(self, config: dict):
@@ -105,6 +122,14 @@ class ForexEngine(BaseEngine):
         self.swap_enabled: bool = config.get("swap_enabled", True)
         self.slippage_pips: float = config.get("slippage_pips", 0.3)
         self._last_swap_dates: dict = {}  # per-symbol swap tracking
+        level = config.get("stop_out_level", DEFAULT_STOP_OUT_LEVEL)
+        if isinstance(level, bool) or not isinstance(level, (int, float)):
+            raise ValueError("stop_out_level must be a finite non-negative number")
+        level = float(level)
+        if not math.isfinite(level) or level < 0:
+            raise ValueError("stop_out_level must be a finite non-negative number")
+        self.stop_out_level: float = level
+        self.stop_outs: List[Dict[str, Any]] = []
 
     def can_execute(self, symbol: str, direction: int, bar: pd.Series) -> bool:
         """Forex: 24x5, no restrictions."""
@@ -168,6 +193,89 @@ class ForexEngine(BaseEngine):
             _lot_units(_normalize_symbol(symbol), self.lot_size), self._last_swap_dates,
         )
         self.capital += swap
+
+    def after_rebalance_bar(
+        self,
+        timestamp: pd.Timestamp,
+        data_map: Dict[str, pd.DataFrame],
+        codes: List[str],
+    ) -> bool:
+        """Apply swap, then close the book if the bar breached the stop-out level."""
+        stop_run = super().after_rebalance_bar(timestamp, data_map, codes)
+        self._apply_stop_out(timestamp, data_map)
+        return stop_run
+
+    def _stop_out_mark(
+        self, symbol: str, timestamp: pd.Timestamp, data_map: Dict[str, pd.DataFrame],
+    ) -> float:
+        """Adverse intra-bar price for one open position.
+
+        A position with a bar at ``timestamp`` is marked at its bar's adverse
+        extreme (low for a long, high for a short), the same convention the
+        crypto liquidation check uses, so a wick that breaches the stop-out
+        level counts. A position without a bar keeps its last valuation price.
+        """
+        pos = self.positions[symbol]
+        frame = data_map.get(symbol)
+        if frame is not None and timestamp in frame.index:
+            return _liquidation_mark(frame.loc[timestamp], pos)
+        code_to_col = getattr(self, "_code_to_col", None) or {}
+        close_arr = getattr(self, "_close_arr", None)
+        col = code_to_col.get(symbol)
+        if close_arr is None or col is None:
+            return pos.entry_price
+        return self._safe_price(
+            None, timestamp, symbol, pos.entry_price,
+            _arr=close_arr, _row=self._bar_idx, _col=col,
+            _val_arr=getattr(self, "_val_arr", None),
+        )
+
+    def _apply_stop_out(
+        self, timestamp: pd.Timestamp, data_map: Dict[str, pd.DataFrame],
+    ) -> None:
+        """Close every position once equity reaches the stop-out margin level.
+
+        Margin level is equity over margin in use, with every position marked
+        at its adverse intra-bar price. A leveraged FX account cannot carry a
+        loss past its margin: the broker closes it out. Without this the book
+        kept running at negative equity and could recover to a small reported
+        loss after losing more than the whole account.
+        """
+        if not self.positions:
+            return
+        marks = {
+            symbol: self._stop_out_mark(symbol, timestamp, data_map)
+            for symbol in self.positions
+        }
+        used_margin = 0.0
+        equity = self.capital
+        for symbol, pos in self.positions.items():
+            margin = self._calc_margin(symbol, pos.size, pos.entry_price, pos.leverage)
+            used_margin += margin
+            equity += margin + self._calc_pnl(
+                symbol, pos.direction, pos.size, pos.entry_price, marks[symbol]
+            )
+        if used_margin <= 0 or equity > self.stop_out_level * used_margin:
+            return
+        closed = sorted(self.positions)
+        for symbol in closed:
+            pos = self.positions[symbol]
+            self._active_symbol = symbol
+            exit_price = self.apply_slippage(marks[symbol], -pos.direction)
+            self._close_position(symbol, exit_price, timestamp, "stop_out")
+        self.stop_outs.append({
+            "timestamp": str(timestamp),
+            "margin_level": equity / used_margin,
+            "stop_out_level": self.stop_out_level,
+            "symbols": closed,
+        })
+
+    def _engine_diagnostics(self) -> Dict[str, Any]:
+        """Report margin stop-outs, which end positions the signal still wanted."""
+        diagnostics = dict(super()._engine_diagnostics())
+        if self.stop_outs:
+            diagnostics["stop_outs"] = list(self.stop_outs)
+        return diagnostics
 
     def get_contract_multiplier(self, symbol: str) -> float:
         """Forex: multiplier is 1.0 (size is in currency units)."""
